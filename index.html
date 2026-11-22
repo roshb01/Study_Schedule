@@ -285,6 +285,97 @@ const BOOK_META = {
 function chapterKey(c){ return c.book + "-" + c.ch; }
 
 // Build UNITS: phase 1 = primary reading (book or summary). phase 2 = review pass (only if rp>0)
+
+/* ============================================================
+   TOPIC CLUSTERING (layer on top of ROI + book rotation)
+   - ROI order and the Gabbe/Novak/Speroff rotation stay the backbone.
+   - When a chapter is read, related chapters are pulled forward in their own book's queue,
+     but only if their ROI is close (gap <= TOPIC_ROI_GAP) or they are short (<= TOPIC_SHORT_HOURS),
+     or both chapters are marked as a "strong" pair that should be read together regardless of ROI.
+   - Inside a topic, foundation chapters are read before applied ones (same eligibility rules).
+   - Hard cap: a chapter with ROI >= 40 is never pushed more than ~TOPIC_CAP_BOOK_HOURS of its own
+     book's reading later than in the pure-ROI order (about a week in calendar time).
+   ============================================================ */
+const TOPIC_ROI_GAP = 15;
+const TOPIC_SHORT_HOURS = 1;
+const TOPIC_CAP_BOOK_HOURS = 18; // hours of total reading (~6h per study day)
+const TOPIC_CLUSTERS = [
+  {name:'צוואר הרחם', members:['N16','N38'], strong:['N16','N38']},
+  {name:'לידה', members:['G13','G17','G14','G19','G21','G22','G15','G16','G18'], strong:['G13','G17','G14','G19']},
+  {name:'לידה מוקדמת', members:['G36','G35','G37'], strong:['G36','G35','G37']},
+  {name:'הערכת עובר וגדילה', members:['G30','G27','G28','G9','G10','G29'], strong:[]},
+  {name:'דימום', members:['G20','G23'], strong:[]},
+  {name:'יל"ד וכליה', members:['G38','G44'], strong:[]},
+  {name:'סוכרת והשמנה', members:['G45','G46','S17'], strong:[]},
+  {name:'תירואיד ואדרנל', members:['S18','G47','S13','G48'], strong:[]},
+  {name:'המטולוגיה', members:['G49','G50','G40'], strong:['G49','G50']},
+  {name:'זיהומים', members:['G57','G58','N15'], strong:[]},
+  {name:'הפלות ואובדן הריון', members:['N32','S33','G33','G34'], strong:['N32','S33']},
+  {name:'אנדומטריוזיס וכאב', members:['S14','N12','N13','S35'], strong:['N13','S35']},
+  {name:'רצפת אגן', members:['N29','N30','N31'], strong:['N29','N30']},
+  {name:'מחזור ואמנוריאה', members:['S4','S5','S3','S10'], strong:['S4','S10']},
+  {name:'PCOS והיפראנדרוגניזם', members:['S11','S12'], strong:['S11','S12']},
+  {name:'פוריות', members:['S28','S29','S30','S31','S32'], strong:['S28','S30','S31']},
+  {name:'התפתחות ובגרות', members:['N5','S2','S8','S9','N9'], strong:[]},
+  {name:'אמצעי מניעה', members:['S25','S26','S27','S24'], strong:['S25','S26','S27']},
+  {name:'מנופאוזה', members:['S21','S22','S23'], strong:[]},
+  {name:'גנטיקה', members:['G12','S34'], strong:[]},
+  {name:'פיזיולוגיה של הריון', members:['S6','G1','G2','G3','G4'], strong:[]},
+];
+function topicNameOf(book,ch){ const k=book[0]+ch; const cl=TOPIC_CLUSTERS.find(c=>c.members.includes(k)); return cl?cl.name:null; }
+function topicRoundRobin(byBook){
+  const books=['Gabbe','Novak','Speroff'];
+  const id=c=>c.book[0]+c.ch;
+  const hrs=c=> c.pp / (c.src==='summary' ? 10 : 5); // fixed default rates -> deterministic order
+  const byId={}; books.forEach(b=>byBook[b].forEach(c=>byId[id(c)]=c));
+  const clusterOf={};
+  TOPIC_CLUSTERS.forEach(cl=>cl.members.forEach((m,i)=>{ clusterOf[m]={cl,i}; }));
+  const eligible=(m,a)=>{
+    if(m.roi >= a.roi - TOPIC_ROI_GAP || hrs(m) <= TOPIC_SHORT_HOURS) return true;
+    const cl=clusterOf[id(a)]; return !!cl && cl.cl.strong.includes(id(m)) && cl.cl.strong.includes(id(a));
+  };
+  // deadlines for high-ROI chapters (in hours of their own book) from the pure-ROI order
+  // deadline = total reading hours (all books) before the chapter in the pure-ROI rotation + slack
+  const deadline={};
+  { const q={}; books.forEach(b=>q[b]=[...byBook[b]]); let cum=0, left=true;
+    while(left){ left=false; for(const b of books){ const c=q[b].shift(); if(!c) continue; left=true;
+      if(c.roi>=40) deadline[id(c)]=cum+TOPIC_CAP_BOOK_HOURS; cum+=hrs(c); } } }
+  let globalHours=0;
+  const clusterTop={}; // highest ROI already read in each cluster (anchor of the chain)
+  const taken=new Set(), boost={Gabbe:[],Novak:[],Speroff:[]}, bookHours={Gabbe:0,Novak:0,Speroff:0};
+  const out=[]; const total=books.reduce((n,b)=>n+byBook[b].length,0);
+  // hours of not-yet-read strong foundation chapters that must precede x (same book)
+  const foundHrs=x=>{ const cl=clusterOf[id(x)]; if(!cl || !cl.cl.strong.includes(id(x))) return 0; let h=0;
+    for(let j=0;j<cl.i;j++){ const m=byId[cl.cl.members[j]]; if(m && m.book===x.book && !taken.has(id(m)) && cl.cl.strong.includes(id(m))) h+=hrs(m); } return h; };
+  const pick=b=>{
+    let c=boost[b].find(x=>!taken.has(id(x))) || byBook[b].find(x=>!taken.has(id(x)));
+    if(!c) return null;
+    const cl=clusterOf[id(c)];
+    if(cl){ for(let j=0;j<cl.i;j++){ const m=byId[cl.cl.members[j]]; if(m && m.book===b && !taken.has(id(m)) && eligible(m,c)){ c=m; break; } } }
+    // hard cap: never let a high-ROI chapter slip past its deadline
+    const due=byBook[b].filter(x=>!taken.has(id(x)) && deadline[id(x)]!=null && x!==c && globalHours+hrs(c)+foundHrs(x) > deadline[id(x)]);
+    if(due.length){
+      due.sort((x,y)=>deadline[id(x)]-deadline[id(y)]); c=due[0];
+      // even when forced by the cap, a strongly-linked foundation chapter of the same book goes first
+      const cl2=clusterOf[id(c)];
+      if(cl2){ for(let j=0;j<cl2.i;j++){ const m=byId[cl2.cl.members[j]]; if(m && m.book===b && !taken.has(id(m)) && cl2.cl.strong.includes(id(m)) && cl2.cl.strong.includes(id(c))){ c=m; break; } } }
+    }
+    return c;
+  };
+  while(out.length<total){
+    let moved=false;
+    for(const b of books){
+      const c=pick(b); if(!c) continue;
+      taken.add(id(c)); out.push(c); bookHours[b]+=hrs(c); globalHours+=hrs(c); moved=true;
+      const cl=clusterOf[id(c)];
+      if(cl){ const top=Math.max(clusterTop[cl.cl.name]||0, c.roi); clusterTop[cl.cl.name]=top; }
+      if(cl) cl.cl.members.forEach(x=>{ const m=byId[x]; if(m && !taken.has(x) && eligible(m,{...c,roi:clusterTop[cl.cl.name]}) && !boost[m.book].includes(m)) boost[m.book].push(m); });
+    }
+    if(!moved) break;
+  }
+  return out;
+}
+
 function buildUnits(){
   const byBook = { Gabbe: [], Novak: [], Speroff: [] };
   CHAPTERS_RAW.forEach(c => byBook[c.book].push(c));
@@ -304,7 +395,7 @@ function buildUnits(){
     return out;
   }
 
-  const phase1Order = roundRobin(byBook);
+  const phase1Order = topicRoundRobin(byBook);
   const phase1Units = phase1Order.map(c => ({
     key: chapterKey(c)+"-p1", chapterKey: chapterKey(c), book:c.book, ch:c.ch, name:c.name,
     roi:c.roi, phase:1, pages:c.pp, kind: (c.src==="summary" ? "summary" : "book"),
@@ -767,38 +858,37 @@ function applyDeptExamPriority(baseQueue, startDate, maxDays){
 
   let restUnits = baseQueue.filter(u=> !stillNeedsPlacement.includes(u.book+'-'+u.ch));
 
-  // process most urgent (soonest deadline) first, so they claim their ideal slot before looser ones
-  stillNeedsPlacement.sort((a,b)=> pinned[a].latest < pinned[b].latest ? -1 : 1);
+  // Chapters sharing a deadline (same exam) are placed together as one block, most urgent block
+  // first, each as late as possible while every chapter in the block still meets the deadline.
+  // (Placing them one by one let a later insertion push an earlier one past its deadline.)
+  const groups = {};
+  stillNeedsPlacement.forEach(k=>{ const L=pinned[k].latest; (groups[L]=groups[L]||[]).push(k); });
+  const blockOk = (arr, keys)=> keys.every(k=>{ const p=pinned[k]; const cd=completionDateFor(arr,p.book,p.ch,startDate,maxDays); return cd && cd<=p.latest; });
+  const placedKeys = [];
+  Object.keys(groups).sort().forEach(L=>{
+    const keys = groups[L];
+    const block = [];
+    // keep the block in the normal (ROI/topic) order
+    baseQueue.forEach(u=>{ if(keys.includes(u.book+'-'+u.ch)) block.push(u); });
+    let lo=0, hi=restUnits.length, best=-1;
+    while(lo<=hi){
+      const mid=Math.floor((lo+hi)/2);
+      const trial=[...restUnits.slice(0,mid), ...block, ...restUnits.slice(mid)];
+      if(blockOk(trial, keys)){ best=mid; lo=mid+1; } else { hi=mid-1; }
+    }
+    let idx = best===-1 ? 0 : best;
+    // don't push previously placed (more urgent) blocks past their deadlines
+    while(idx>0 && !blockOk([...restUnits.slice(0,idx), ...block, ...restUnits.slice(idx)], placedKeys)) idx--;
+    restUnits=[...restUnits.slice(0,idx), ...block, ...restUnits.slice(idx)];
+    placedKeys.push(...keys);
+  });
 
   stillNeedsPlacement.forEach(k=>{
     const {earliest, latest, book, ch, examDate} = pinned[k];
-    const units = pinnedUnitsByKey[k];
-
-    // binary search for the LATEST insertion index that still meets the deadline
-    // (pushes it as close to `latest` as possible, avoiding needless earliness)
-    let lo = 0, hi = restUnits.length, best = -1;
-    while(lo <= hi){
-      const mid = Math.floor((lo+hi)/2);
-      const trial = [...restUnits.slice(0,mid), ...units, ...restUnits.slice(mid)];
-      const cd = completionDateFor(trial, book, ch, startDate, maxDays);
-      if(cd && cd <= latest){ best = mid; lo = mid+1; }
-      else { hi = mid-1; }
-    }
-
-    if(best === -1){
-      // can't meet the deadline even inserted at the very front - insert at front anyway (best effort)
-      restUnits = [...units, ...restUnits];
-      const cd = completionDateFor(restUnits, book, ch, startDate, maxDays);
-      notifications.push({book, ch, examDate, status:'deadline-at-risk', date: cd, latest});
-    } else {
-      restUnits = [...restUnits.slice(0,best), ...units, ...restUnits.slice(best)];
-      const cd = completionDateFor(restUnits, book, ch, startDate, maxDays);
-      if(cd && cd < earliest){
-        notifications.push({book, ch, examDate, status:'moved-still-early', date: cd, earliest});
-      } else {
-        notifications.push({book, ch, examDate, status:'moved-ok', date: cd});
-      }
-    }
+    const cd = completionDateFor(restUnits, book, ch, startDate, maxDays);
+    if(!cd || cd > latest) notifications.push({book, ch, examDate, status:'deadline-at-risk', date: cd, latest});
+    else if(cd < earliest) notifications.push({book, ch, examDate, status:'moved-still-early', date: cd, earliest});
+    else notifications.push({book, ch, examDate, status:'moved-ok', date: cd});
   });
 
   return {queue: restUnits, notifications};
@@ -1267,7 +1357,7 @@ function renderToday(schedule){
             <span class="pill" style="background:${meta.bg};color:${meta.color}">${meta.label}</span>
             <span class="assign-title">פרק ${a.ch}: ${a.name}</span>
           </div>
-          <div class="assign-meta">ROI ${a.roi} · ${phaseLabel} · מתוכנן: ${a.pages} עמ' · ≈${(a.pages/rateForUnit(a)).toFixed(1)} שעות (${rateForUnit(a)} עמ'/שעה)</div>
+          <div class="assign-meta">${topicNameOf(a.book,a.ch)?`<span class="pill" style="background:#eef0f4;color:#445">נושא: ${topicNameOf(a.book,a.ch)}</span> `:''}ROI ${a.roi} · ${phaseLabel} · מתוכנן: ${a.pages} עמ' · ≈${(a.pages/rateForUnit(a)).toFixed(1)} שעות (${rateForUnit(a)} עמ'/שעה)</div>
         </div>
         <div class="assign-controls">
           <label style="font-size:12.5px;color:var(--ink-soft)">נקרא עד כה: <b>${done}</b> מתוך ${unitTotal(a.unitKey)} · כמה עמודים קראת עכשיו?</label>
