@@ -823,7 +823,10 @@ function applyDeptExamPriority(baseQueue, startDate, maxDays){
   const pinned = {}; // "book-ch" -> {earliest, latest, examDate, book, ch}
   exams.forEach(exam=>{
     const latest = addDays(exam.date, -(exam.bufferDays||0));
-    const earliest = addDays(exam.date, -DEPT_EXAM_MAX_LEAD_DAYS);
+    // with a long question-practice period (buffer close to/over 3 weeks) the window is 7 days before the deadline
+    const latestTmp = addDays(exam.date, -(exam.bufferDays||0));
+    const earliestA = addDays(exam.date, -DEPT_EXAM_MAX_LEAD_DAYS), earliestB = addDays(latestTmp, -7);
+    const earliest = earliestA < earliestB ? earliestA : earliestB;
     exam.chapters.forEach(({book,ch})=>{
       const k = book+'-'+ch;
       if(!pinned[k] || latest < pinned[k].latest){
