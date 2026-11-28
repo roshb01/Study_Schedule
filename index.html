@@ -1858,6 +1858,7 @@ function renderSyllabus(){
 /* ---------- SETTINGS TAB ---------- */
 /* ---------- STAGE 2 TAB ---------- */
 /* ---------- DEPARTMENT EXAMS TAB ---------- */
+const DE_DRAFT = {date:'', buffer:5, book:'Speroff', chapters:[]};
 function renderDeptExams(){
   const wrap = el(`<div class="tab-panel active"></div>`);
 
@@ -1865,7 +1866,7 @@ function renderDeptExams(){
     <div class="card">
       <h2>מבחני מחלקה</h2>
       <div class="hint">
-        מבחני מחלקה במהלך שלב 1 (בד"כ כל כמה חודשים, על פרק אחד מכל ספר). הזן את התאריך והפרקים -
+        מבחני מחלקה במהלך שלב 1 (בד"כ כל כמה חודשים). הזן את התאריך וכמה פרקים שצריך, מכל ספר -
         הכלי יבדוק מתי הפרקים האלה צפויים להילמד לפי הסדר הרגיל, ויזיז אותם בדיוק כמה שצריך (לא יותר):
         קדימה אם יש סיכון שיילמדו מאוחר מדי, או אחורה אם הם היו נלמדים מוקדם מדי (יותר מ-3 שבועות לפני המבחן) -
         כדי שלא תשכח אותם עד המבחן. פרק שכבר נמצא בטווח הנכון לא זז בכלל.
@@ -1873,40 +1874,59 @@ function renderDeptExams(){
     </div>
   `);
 
+  const chapterPicker = (idPrefix)=>{
+    const books=['Gabbe','Novak','Speroff'];
+    const bookSel = `<select id="${idPrefix}-book">${books.map(bk=>`<option value="${bk}" ${bk===DE_DRAFT.book?'selected':''}>${BOOK_META[bk].label}</option>`).join('')}</select>`;
+    return `<div class="assign-controls" style="flex-wrap:wrap;gap:8px">${bookSel}<select id="${idPrefix}-ch" style="max-width:100%"></select><button class="btn small" id="${idPrefix}-addch">+ הוסף פרק</button></div>`;
+  };
+  const fillChapters = (root, idPrefix, exclude)=>{
+    const bk = root.querySelector(`#${idPrefix}-book`).value;
+    const sel = root.querySelector(`#${idPrefix}-ch`);
+    sel.innerHTML='';
+    CHAPTERS_RAW.filter(c=>c.book===bk).sort((x,y)=>x.ch-y.ch).forEach(c=>{
+      if(exclude.some(e=>e.book===bk && e.ch===c.ch)) return;
+      sel.appendChild(el(`<option value="${c.ch}">${c.ch}. ${c.name}</option>`));
+    });
+  };
+  const chip = (c, onRemove)=>{
+    const meta = BOOK_META[c.book]; const cd = CHAPTERS_RAW.find(x=>x.book===c.book && x.ch===c.ch);
+    const n = el(`<span class="pill" style="background:${meta.bg};color:${meta.color};display:inline-flex;gap:6px;align-items:center">${meta.label} ${c.ch}${cd?': '+cd.name:''}${onRemove?' <button class="btn small secondary" style="padding:0 6px;line-height:1.4" title="הסר">✕</button>':''}</span>`);
+    if(onRemove) n.querySelector('button').onclick = onRemove;
+    return n;
+  };
+
   const addCard = el(`
     <div class="card">
       <h2>הוספת מבחן מחלקה</h2>
       <div class="settings-grid">
-        <div class="setting-item"><label>תאריך המבחן</label><input type="date" id="de-date"/></div>
-        <div class="setting-item"><label>ימים לתרגול שאלות לפני המבחן</label><input type="number" min="0" id="de-buffer" value="5"/></div>
+        <div class="setting-item"><label>תאריך המבחן</label><input type="date" id="de-date" value="${DE_DRAFT.date}"/></div>
+        <div class="setting-item"><label>ימים לתרגול שאלות לפני המבחן</label><input type="number" min="0" id="de-buffer" value="${DE_DRAFT.buffer}"/></div>
       </div>
-      <div class="settings-grid" style="margin-top:10px">
-        <div class="setting-item"><label>פרק ממיילדות (Gabbe)</label><select id="de-gabbe"><option value="">— אין —</option></select></div>
-        <div class="setting-item"><label>פרק מגניקולוגיה (Novak)</label><select id="de-novak"><option value="">— אין —</option></select></div>
-        <div class="setting-item"><label>פרק מפוריות (Speroff)</label><select id="de-speroff"><option value="">— אין —</option></select></div>
-      </div>
-      <div style="margin-top:12px"><button class="btn" id="de-add">הוסף מבחן</button></div>
+      <div style="margin-top:10px"><label style="font-size:13px">פרקים למבחן (אפשר כמה מכל ספר):</label></div>
+      ${chapterPicker('de')}
+      <div id="de-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px"></div>
+      <div style="margin-top:12px"><button class="btn" id="de-add">שמור מבחן</button></div>
     </div>
   `);
-  ['Gabbe','Novak','Speroff'].forEach(book=>{
-    const sel = addCard.querySelector(`#de-${book.toLowerCase()}`);
-    const chapters = CHAPTERS_RAW.filter(c=>c.book===book).sort((a,b)=>a.ch-b.ch);
-    chapters.forEach(c=>{
-      sel.appendChild(el(`<option value="${c.ch}">${c.ch}. ${c.name}</option>`));
-    });
-  });
-
+  fillChapters(addCard,'de',DE_DRAFT.chapters);
+  const chipsBox = addCard.querySelector('#de-chips');
+  if(!DE_DRAFT.chapters.length) chipsBox.appendChild(el(`<span class="hint">עוד לא נבחרו פרקים.</span>`));
+  DE_DRAFT.chapters.forEach((c,i)=> chipsBox.appendChild(chip(c, ()=>{ DE_DRAFT.chapters.splice(i,1); render(); })));
+  addCard.querySelector('#de-date').onchange = e=>{ DE_DRAFT.date = e.target.value; };
+  addCard.querySelector('#de-buffer').onchange = e=>{ DE_DRAFT.buffer = e.target.value; };
+  addCard.querySelector('#de-book').onchange = e=>{ DE_DRAFT.book = e.target.value; fillChapters(addCard,'de',DE_DRAFT.chapters); };
+  addCard.querySelector('#de-addch').onclick = ()=>{
+    const v = addCard.querySelector('#de-ch').value; if(!v) return;
+    DE_DRAFT.chapters.push({book: addCard.querySelector('#de-book').value, ch: Number(v)});
+    render();
+  };
   addCard.querySelector('#de-add').onclick = ()=>{
     const date = addCard.querySelector('#de-date').value;
-    if(!date) return;
+    if(!date){ alert('בחר תאריך מבחן'); return; }
+    if(!DE_DRAFT.chapters.length){ alert('הוסף לפחות פרק אחד'); return; }
     const bufferDays = Math.max(0, Number(addCard.querySelector('#de-buffer').value)||0);
-    const chapters = [];
-    [['Gabbe','de-gabbe'],['Novak','de-novak'],['Speroff','de-speroff']].forEach(([book,id])=>{
-      const v = addCard.querySelector('#'+id).value;
-      if(v) chapters.push({book, ch:Number(v)});
-    });
-    if(!chapters.length) return;
-    STATE.deptExams.push({key:'de-'+Date.now(), date, bufferDays, chapters});
+    STATE.deptExams.push({key:'de-'+Date.now(), date, bufferDays, chapters:[...DE_DRAFT.chapters]});
+    DE_DRAFT.date=''; DE_DRAFT.buffer=5; DE_DRAFT.chapters=[];
     saveState(); render();
   };
 
@@ -1934,11 +1954,26 @@ function renderDeptExams(){
           </div>
           <div class="assign-meta">חייב להסתיים עד ${exam.bufferDays} ימים לפני</div>
         </div>
-        <div style="display:flex;flex-wrap:wrap;gap:6px;">${chapText}</div>
-        <div class="assign-controls"><button class="btn small secondary" data-key="${exam.key}">הסר מבחן</button></div>
+        <div class="de-exam-chips" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+        ${chapterPicker('dx-'+exam.key)}
+        <div class="assign-controls"><button class="btn small secondary de-remove" data-key="${exam.key}">הסר מבחן</button></div>
       </div>
     `);
-    item.querySelector('button').onclick = ()=>{
+    const pfx='dx-'+exam.key;
+    fillChapters(item,pfx,exam.chapters);
+    item.querySelector(`#${pfx}-book`).onchange = ()=> fillChapters(item,pfx,exam.chapters);
+    item.querySelector(`#${pfx}-addch`).onclick = ()=>{
+      const v = item.querySelector(`#${pfx}-ch`).value; if(!v) return;
+      exam.chapters.push({book:item.querySelector(`#${pfx}-book`).value, ch:Number(v)}); saveState(); render();
+    };
+    const ec = item.querySelector('.de-exam-chips');
+    exam.chapters.forEach((c,i)=> ec.appendChild(chip(c, ()=>{
+      if(exam.chapters.length===1){ if(!confirm('זה הפרק האחרון במבחן - להסיר את כל המבחן?')) return; STATE.deptExams = STATE.deptExams.filter(e=>e.key!==exam.key); }
+      else exam.chapters.splice(i,1);
+      saveState(); render();
+    })));
+    item.querySelector('.de-remove').onclick = ()=>{
+      if(!confirm('להסיר את המבחן?')) return;
       STATE.deptExams = STATE.deptExams.filter(e=>e.key!==exam.key);
       saveState(); render();
     };
