@@ -441,6 +441,7 @@ let STATE = {
   dailyLog: {},       // 'YYYY-MM-DD' -> {practice:bool, anki:bool}
   syllabusManual: {}, // 'book-ch' -> bool (for syllabus chapters not tracked by the page-based plan)
   researchHours: {},  // 'YYYY-MM-DD' -> hours (0-2) dedicated to research/writing that day
+  partialHours: {},   // 'YYYY-MM-DD' -> total hours available that day (partial day; overrides the day type's hours)
   deptExams: [],       // [{key, date:'YYYY-MM-DD', bufferDays, chapters:[{book,ch}]}] department exams during stage 1
   stage2: {
     weakChapters: [],   // [{key, book, ch, name, notePages, pagesDone}]
@@ -494,6 +495,7 @@ function mergeIncomingState(incoming){
     dailyLog: incoming.dailyLog || {},
     syllabusManual: incoming.syllabusManual || {},
     researchHours: incoming.researchHours || {},
+    partialHours: incoming.partialHours || {},
     deptExams: incoming.deptExams || [],
     stage2: {
       weakChapters: (incoming.stage2 && incoming.stage2.weakChapters) || [],
@@ -706,12 +708,30 @@ function hoursForType(type){
   return STATE.settings.reducedHours; // oncall or after
 }
 
+function partialHoursFor(dateStr){
+  const v = (STATE.partialHours||{})[dateStr];
+  return (v===undefined || v===null || v==='') ? null : Number(v);
+}
+function setPartialHours(dateStr, v){
+  if(!STATE.partialHours) STATE.partialHours = {};
+  if(v===null || v==='' || isNaN(Number(v))) delete STATE.partialHours[dateStr];
+  else STATE.partialHours[dateStr] = Math.max(0, Math.min(16, Number(v)));
+}
+function askPartialHours(dateStr){
+  const cur = partialHoursFor(dateStr);
+  const ans = prompt(`יום חלקי ${dateStr}: כמה שעות סה"כ זמינות לך ביום הזה (כולל שעת תרגול+אנקי)?\nהשאר ריק כדי לבטל ולחזור לשעות הרגילות של סוג היום.`, cur!=null?String(cur):'');
+  if(ans===null) return false;
+  setPartialHours(dateStr, ans.trim()===''?null:ans.trim());
+  return true;
+}
 function researchHoursFor(dateStr){
   return STATE.researchHours[dateStr] || 0;
 }
 
 function netStudyHours(dateStr, type){
-  return Math.max(0, hoursForType(type) - STATE.settings.dailyFixedHours - researchHoursFor(dateStr));
+  const p = partialHoursFor(dateStr);
+  const gross = p!=null ? p : hoursForType(type);
+  return Math.max(0, gross - STATE.settings.dailyFixedHours - researchHoursFor(dateStr));
 }
 
 function countResearchDaysInMonth(ymKey){
@@ -1299,7 +1319,9 @@ function renderToday(schedule){
   }
 
   const type = day.type;
-  const typeLabel = type==='regular' ? 'יום רגיל' : (type==='oncall' ? 'יום תורנות' : 'יום אחרי תורנות');
+  const baseTypeLabel = type==='regular' ? 'יום רגיל' : (type==='oncall' ? 'יום תורנות' : 'יום אחרי תורנות');
+  const partialToday = partialHoursFor(day.date);
+  const typeLabel = partialToday!=null ? `יום חלקי (${partialToday} שעות) · ${baseTypeLabel}` : baseTypeLabel;
   const researchToday = researchHoursFor(day.date);
   const researchCountMonth = countResearchDaysInMonth(monthKey(day.date));
 
@@ -1320,6 +1342,10 @@ function renderToday(schedule){
       <div class="hint">תקציב למידה להיום: ${netStudyHours(day.date,type).toFixed(1)} שעות (אחרי ${STATE.settings.dailyFixedHours} שעות תרגול+אנקי${researchToday>0?` ו-${researchToday} שעות מחקר`:''})</div>
       <div class="daily-fixed" style="margin-top:0;margin-bottom:8px;">
         <div class="fixed-item">
+          <label style="font-size:13.5px">יום חלקי - סה"כ שעות זמינות היום:</label>
+          <input type="number" min="0" max="16" step="0.5" id="partial-input" placeholder="רגיל" value="${partialToday!=null?partialToday:''}"/>
+        </div>
+        <div class="fixed-item">
           <label style="font-size:13.5px">שעות מחקר/כתיבה היום:</label>
           <input type="number" min="0" max="2" step="0.5" id="research-input" value="${researchToday}"/>
         </div>
@@ -1335,6 +1361,11 @@ function renderToday(schedule){
     const v = Math.max(0, Math.min(2, Number(e.target.value)||0));
     if(v===0) delete STATE.researchHours[day.date];
     else STATE.researchHours[day.date] = v;
+    saveState(); render();
+  };
+
+  card.querySelector('#partial-input').onchange = (e)=>{
+    setPartialHours(day.date, e.target.value===''?null:e.target.value);
     saveState(); render();
   };
 
@@ -1563,7 +1594,7 @@ function renderCalendar(schedule){
   const card = el(`
     <div class="card">
       <h2>לוח קדימה</h2>
-      <div class="hint">הצצה לימים המתוכננים לפי הקצב הנוכחי (מתעדכן אוטומטית לפי מה שסימנת שכבר בוצע)</div>
+      <div class="hint">הצצה לימים המתוכננים לפי הקצב הנוכחי (מתעדכן אוטומטית לפי מה שסימנת שכבר בוצע). לחץ על סוג היום (רגיל/תורנות) כדי להגדיר יום חלקי עם מספר שעות משלך. לטווח ימים - לשונית "תורנויות חודשיות".</div>
       <div class="cal-day-list" id="cal-list"></div>
     </div>
   `);
@@ -1572,8 +1603,11 @@ function renderCalendar(schedule){
   schedule.forEach(day=>{
     const row = el(`<div class="cal-row ${day.date===today?'today-row':''}"></div>`);
     row.appendChild(el(`<div class="cal-date">${dayLabel(day.date)}</div>`));
-    const typeLbl = day.type==='regular'?'רגיל':(day.type==='oncall'?'תורנות':'אחרי');
-    row.appendChild(el(`<div class="cal-type ${day.type}">${typeLbl}</div>`));
+    const ph = partialHoursFor(day.date);
+    const typeLbl = (day.type==='regular'?'רגיל':(day.type==='oncall'?'תורנות':'אחרי')) + (ph!=null?` · חלקי ${ph}ש'`:'');
+    const typeEl = el(`<div class="cal-type ${ph!=null?'after':day.type}" style="cursor:pointer" title="לחץ להגדרת יום חלקי">${typeLbl} ✎</div>`);
+    typeEl.onclick = ()=>{ if(askPartialHours(day.date)){ saveState(); render(); } };
+    row.appendChild(typeEl);
     const assignWrap = el(`<div class="cal-assign"></div>`);
     if(day.researchHours>0){
       assignWrap.appendChild(el(`<span class="cal-chip" style="background:#eef1f5;color:var(--navy-soft);font-weight:700">📝 ${day.researchHours} ש' מחקר</span>`));
@@ -1691,7 +1725,52 @@ function renderOnCall(){
   loadTextareaFor(CAL_MONTH_VIEW);
   setTimeout(refreshPreview, 0);
   wrap.appendChild(card);
+  wrap.appendChild(renderPartialRangeCard());
   return wrap;
+}
+
+function renderPartialRangeCard(){
+  const today = todayStr();
+  const entries = Object.keys(STATE.partialHours||{}).filter(d=>d>=today).sort();
+  const card = el(`
+    <div class="card">
+      <h2>ימים חלקיים (תכנון קדימה)</h2>
+      <div class="hint">לתקופה שבה אין לך ימי למידה מלאים: הגדר כמה שעות סה"כ זמינות ביום (כולל שעת תרגול+אנקי). התוכנית ומבחני המחלקה יחושבו מראש לפי זה.</div>
+      <div class="settings-grid">
+        <div class="setting-item"><label>מתאריך</label><input type="date" id="pr-from" value="${today}"/></div>
+        <div class="setting-item"><label>עד תאריך (כולל)</label><input type="date" id="pr-to"/></div>
+        <div class="setting-item"><label>שעות זמינות ביום</label><input type="number" min="0" max="16" step="0.5" id="pr-hours" value="4"/></div>
+      </div>
+      <div class="fixed-item" style="margin-top:8px"><input type="checkbox" id="pr-regular-only" checked/><label for="pr-regular-only">רק ימים רגילים (ימי תורנות ואחרי תורנות נשארים כמו שהם)</label></div>
+      <div style="margin-top:10px">
+        <button class="btn" id="pr-apply">החל על הטווח</button>
+        <button class="btn secondary" id="pr-clear">בטל ימים חלקיים בטווח</button>
+      </div>
+      <div class="footnote" id="pr-list"></div>
+    </div>`);
+  const eachDay=(from,to,fn)=>{ let d=from; let n=0; while(d<=to && n<400){ fn(d); d=addDays(d,1); n++; } };
+  card.querySelector('#pr-apply').onclick=()=>{
+    const from=card.querySelector('#pr-from').value, to=card.querySelector('#pr-to').value;
+    const h=card.querySelector('#pr-hours').value; const regOnly=card.querySelector('#pr-regular-only').checked;
+    if(!from||!to||to<from){ alert('בחר טווח תאריכים תקין'); return; }
+    if(h===''){ alert('הזן מספר שעות'); return; }
+    let cnt=0; eachDay(from,to,d=>{ if(regOnly && getDayType(d)!=='regular') return; setPartialHours(d,h); cnt++; });
+    saveState(); render(); alert(`הוגדרו ${cnt} ימים חלקיים (${h} שעות).`);
+  };
+  card.querySelector('#pr-clear').onclick=()=>{
+    const from=card.querySelector('#pr-from').value, to=card.querySelector('#pr-to').value;
+    if(!from||!to||to<from){ alert('בחר טווח תאריכים תקין'); return; }
+    eachDay(from,to,d=>setPartialHours(d,null)); saveState(); render();
+  };
+  const lst=card.querySelector('#pr-list');
+  if(!entries.length) lst.textContent='אין כרגע ימים חלקיים מוגדרים.';
+  else {
+    // compress consecutive dates with the same hours into ranges
+    const ranges=[]; entries.forEach(d=>{ const h=STATE.partialHours[d]; const last=ranges[ranges.length-1];
+      if(last && last.h===h && addDays(last.to,1)===d) last.to=d; else ranges.push({from:d,to:d,h}); });
+    lst.innerHTML='<b>ימים חלקיים מוגדרים:</b> '+ranges.map(r=>`${r.from===r.to?r.from:r.from+' עד '+r.to} (${r.h} ש')`).join(' · ');
+  }
+  return card;
 }
 
 /* ---------- PROGRESS TAB ---------- */
