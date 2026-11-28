@@ -1029,9 +1029,9 @@ function stage2ExamBlockDates(startDate, endDate, count, daysPerExam, finalRevie
 function stage2SuggestedExamCount(){
   const st2 = STATE.stage2;
   if(!st2.targetExamDate) return null;
-  const today = todayStr();
+  const from = stage2StartDate();
   const examCutoff = addDays(st2.targetExamDate, -(st2.finalReviewDays||0));
-  const availableDays = Math.round((parseLocalDate(examCutoff)-parseLocalDate(today))/86400000);
+  const availableDays = Math.round((parseLocalDate(examCutoff)-parseLocalDate(from))/86400000);
   if(availableDays <= 0) return 0;
   const cyclelength = (st2.daysPerExam||4) * 2; // exam block + roughly equal review/debrief time
   return Math.max(0, Math.floor(availableDays / cyclelength));
@@ -1048,7 +1048,18 @@ function stage2HoursDoneToday(rate){
   return rate>0 ? pages/rate : 0;
 }
 
-function simulateStage2(maxDays=400){
+// Stage 2 starts the day after stage 1 is projected to finish (or today, once stage 1 is done).
+let LAST_S1_FINISH = null;
+function stage2StartDate(){
+  const today = todayStr();
+  if(stage1Complete()) return today;
+  if(!LAST_S1_FINISH) LAST_S1_FINISH = simulate().finishDate;
+  if(!LAST_S1_FINISH) return today;
+  const d = addDays(LAST_S1_FINISH, 1);
+  return d > today ? d : today;
+}
+
+function simulateStage2(maxDays=400, startOverride){
   const remaining = STATE.stage2.weakChapters
     .map(w=>{
       const src = CHAPTERS_RAW.find(c=>c.book===w.book && c.ch===w.ch);
@@ -1060,20 +1071,24 @@ function simulateStage2(maxDays=400){
   const {rate, isReal, daysOfData} = stage2EffectiveRate();
 
   const today = todayStr();
+  const start = startOverride || stage2StartDate();
   // rough horizon for spacing exam blocks: target date if given, else a naive estimate ignoring exams
   let horizonEnd = STATE.stage2.targetExamDate;
   if(!horizonEnd){
     const naiveDaysNeeded = rate>0 ? Math.ceil(totalRemaining / (rate * 6)) : 60; // assume ~6 net hrs/day as rough default
-    horizonEnd = addDays(today, Math.max(30, naiveDaysNeeded + 14));
+    horizonEnd = addDays(start, Math.max(30, naiveDaysNeeded + 14));
   }
-  const examBlocks = stage2ExamBlockDates(today, horizonEnd, STATE.stage2.examCount, STATE.stage2.daysPerExam, STATE.stage2.finalReviewDays);
+  const examBlocks = stage2ExamBlockDates(start, horizonEnd, STATE.stage2.examCount, STATE.stage2.daysPerExam, STATE.stage2.finalReviewDays);
   const finalReviewStart = STATE.stage2.targetExamDate ? addDays(STATE.stage2.targetExamDate, -(STATE.stage2.finalReviewDays||0)) : null;
 
-  let qi = 0, date = today, dayCount = 0, finishDate = null;
+  let qi = 0, date = start, dayCount = 0, finishDate = null;
   const queue = remaining.map(w=>({...w}));
   const schedule = [];
+  const target = STATE.stage2.targetExamDate;
 
-  while(qi < queue.length && dayCount < maxDays){
+  // keep projecting until the work is done AND (if set) the target exam date is reached,
+  // so the calendar can show exam blocks and the final-review window too
+  while((qi < queue.length || (target && date <= target)) && dayCount < maxDays){
     const isExamDay = examBlocks.has(date);
     const type = getDayType(date);
     let hoursBudget = isExamDay ? 0 : netStudyHours(date, type);
@@ -1096,11 +1111,11 @@ function simulateStage2(maxDays=400){
       }
     }
     schedule.push({date, isExamDay, isFinalReview: finalReviewStart ? date >= finalReviewStart : false, assignments});
-    if(qi >= queue.length && finishDate===null) finishDate = date;
+    if(queue.length && qi >= queue.length && finishDate===null) finishDate = date;
     date = addDays(date,1);
     dayCount++;
   }
-  if(finishDate===null && schedule.length) finishDate = schedule[schedule.length-1].date;
+  if(finishDate===null && queue.length && schedule.length) finishDate = schedule[schedule.length-1].date;
 
   // buffer-day estimate: total calendar days in the window that weren't needed for the workload itself
   let bufferDays = null;
@@ -1108,7 +1123,7 @@ function simulateStage2(maxDays=400){
     bufferDays = Math.round((parseLocalDate(STATE.stage2.targetExamDate)-parseLocalDate(finishDate))/86400000);
   }
 
-  return { schedule, finishDate, totalRemaining, rate, isReal, daysOfData, examBlocks, bufferDays };
+  return { schedule, finishDate, totalRemaining, rate, isReal, daysOfData, examBlocks, bufferDays, start };
 }
 
 /* ============================================================
@@ -1127,6 +1142,7 @@ function render(){ renderCore(); if(PROGMODAL) fillProgressModal(); }
 function renderCore(){
   const app = document.getElementById('app');
   const {schedule, finishDate} = simulate();
+  LAST_S1_FINISH = finishDate;
   const overall = overallProgress();
 
   const daysLeftToFinish = (()=>{
@@ -1594,36 +1610,87 @@ function renderCalendar(schedule){
   const card = el(`
     <div class="card">
       <h2>לוח קדימה</h2>
-      <div class="hint">הצצה לימים המתוכננים לפי הקצב הנוכחי (מתעדכן אוטומטית לפי מה שסימנת שכבר בוצע). לחץ על סוג היום (רגיל/תורנות) כדי להגדיר יום חלקי עם מספר שעות משלך. לטווח ימים - לשונית "תורנויות חודשיות".</div>
+      <div class="hint">כל הדרך עד המבחן: שלב 1 (קריאה + חזרות), ואחריו שלב 2 (פרקים חלשים, מבחני תרגול וחלון חזרה). מתעדכן אוטומטית לפי מה שסימנת. לחץ על סוג היום (רגיל/תורנות) כדי להגדיר יום חלקי עם מספר שעות משלך; לטווח ימים - לשונית "תורנויות חודשיות".</div>
       <div class="cal-day-list" id="cal-list"></div>
     </div>
   `);
   const list = card.querySelector('#cal-list');
   const today = todayStr();
-  schedule.forEach(day=>{
+  const deptByDate = {};
+  (STATE.deptExams||[]).forEach(e=>{ (deptByDate[e.date]=deptByDate[e.date]||[]).push(e); });
+  const target = STATE.stage2.targetExamDate;
+
+  const addTypeCell = (row, date, type)=>{
+    const ph = partialHoursFor(date);
+    const typeLbl = (type==='regular'?'רגיל':(type==='oncall'?'תורנות':'אחרי')) + (ph!=null?` · חלקי ${ph}ש'`:'');
+    const typeEl = el(`<div class="cal-type ${ph!=null?'after':type}" style="cursor:pointer" title="לחץ להגדרת יום חלקי">${typeLbl} ✎</div>`);
+    typeEl.onclick = ()=>{ if(askPartialHours(date)){ saveState(); render(); } };
+    row.appendChild(typeEl);
+  };
+  const markerChips = (wrapEl, date)=>{
+    (deptByDate[date]||[]).forEach(e=>{
+      wrapEl.appendChild(el(`<span class="cal-chip" style="background:#fde8e8;color:#9b1c1c;font-weight:700">🏥 מבחן מחלקה (${e.chapters.map(c=>(c.book==='Gabbe'?'מ':c.book==='Novak'?'ג':'פ')+c.ch).join(', ')})</span>`));
+    });
+    if(target && date===target) wrapEl.appendChild(el(`<span class="cal-chip" style="background:#223047;color:#fff;font-weight:700">🎯 מבחן שלב א'</span>`));
+  };
+  const sep = (txt)=> list.appendChild(el(`<div style="margin:14px 0 6px;font-weight:800;color:var(--navy);border-bottom:2px solid var(--gold);padding-bottom:4px">${txt}</div>`));
+
+  // ---- stage 1 ----
+  if(!stage1Complete() && schedule.length){
+    sep('שלב 1 - קריאה ראשונה וחזרות');
+    schedule.forEach(day=>{
+      const row = el(`<div class="cal-row ${day.date===today?'today-row':''}"></div>`);
+      row.appendChild(el(`<div class="cal-date">${dayLabel(day.date)}</div>`));
+      addTypeCell(row, day.date, day.type);
+      const assignWrap = el(`<div class="cal-assign"></div>`);
+      markerChips(assignWrap, day.date);
+      if(day.researchHours>0){
+        assignWrap.appendChild(el(`<span class="cal-chip" style="background:#eef1f5;color:var(--navy-soft);font-weight:700">📝 ${day.researchHours} ש' מחקר</span>`));
+      }
+      if(!day.assignments.length) assignWrap.appendChild(el(`<span style="color:var(--ink-soft);font-size:12px">—</span>`));
+      day.assignments.forEach(a=>{
+        const meta = BOOK_META[a.book];
+        const shortBook = a.book==='Gabbe'?'מ':a.book==='Novak'?'ג':'פ';
+        assignWrap.appendChild(el(`<span class="cal-chip" style="background:${meta.bg};color:${meta.color}">פרק ${a.ch} (${shortBook}) · ${a.pages}עמ'${a.phase===2?' חז׳':''}</span>`));
+      });
+      row.appendChild(assignWrap);
+      list.appendChild(row);
+    });
+  }
+
+  // ---- stage 2 ----
+  const s2 = simulateStage2();
+  // number the practice-exam blocks
+  const examDates = [...s2.examBlocks].sort(); const examNo = {}; let n=0, prev=null;
+  examDates.forEach(d=>{ if(!prev || addDays(prev,1)!==d) n++; examNo[d]=n; prev=d; });
+  const weakCount = STATE.stage2.weakChapters.length;
+  sep(`שלב 2 - ${weakCount? 'פרקים חלשים, ':''}מבחני תרגול וחזרה${stage1Complete()?'':` (צפוי להתחיל ${dayLabel(s2.start)})`}`);
+  if(!weakCount) list.appendChild(el(`<div class="footnote">עוד לא הוזנו פרקים חלשים. כשתוסיף אותם (לשונית "שלב 2"), הם ישובצו כאן אוטומטית עם הזמן הדרוש.</div>`));
+  if(!target) list.appendChild(el(`<div class="footnote">הזן תאריך יעד למבחן בלשונית "שלב 2" כדי לראות כאן את מבחני התרגול וחלון החזרה עד המבחן.</div>`));
+  s2.schedule.forEach(day=>{
+    const type = getDayType(day.date);
     const row = el(`<div class="cal-row ${day.date===today?'today-row':''}"></div>`);
     row.appendChild(el(`<div class="cal-date">${dayLabel(day.date)}</div>`));
-    const ph = partialHoursFor(day.date);
-    const typeLbl = (day.type==='regular'?'רגיל':(day.type==='oncall'?'תורנות':'אחרי')) + (ph!=null?` · חלקי ${ph}ש'`:'');
-    const typeEl = el(`<div class="cal-type ${ph!=null?'after':day.type}" style="cursor:pointer" title="לחץ להגדרת יום חלקי">${typeLbl} ✎</div>`);
-    typeEl.onclick = ()=>{ if(askPartialHours(day.date)){ saveState(); render(); } };
-    row.appendChild(typeEl);
+    addTypeCell(row, day.date, type);
     const assignWrap = el(`<div class="cal-assign"></div>`);
-    if(day.researchHours>0){
-      assignWrap.appendChild(el(`<span class="cal-chip" style="background:#eef1f5;color:var(--navy-soft);font-weight:700">📝 ${day.researchHours} ש' מחקר</span>`));
-    }
-    if(!day.assignments.length){
-      assignWrap.appendChild(el(`<span style="color:var(--ink-soft);font-size:12px">—</span>`));
+    markerChips(assignWrap, day.date);
+    if(day.isExamDay){
+      assignWrap.appendChild(el(`<span class="cal-chip" style="background:#fff4d6;color:#7a5600;font-weight:700">📝 מבחן תרגול ${examNo[day.date]||''}</span>`));
     }
     day.assignments.forEach(a=>{
       const meta = BOOK_META[a.book];
       const shortBook = a.book==='Gabbe'?'מ':a.book==='Novak'?'ג':'פ';
-      const chip = el(`<span class="cal-chip" style="background:${meta.bg};color:${meta.color}">פרק ${a.ch} (${shortBook}) · ${a.pages}עמ'${a.phase===2?' חז׳':''}</span>`);
-      assignWrap.appendChild(chip);
+      assignWrap.appendChild(el(`<span class="cal-chip" style="background:${meta.bg};color:${meta.color}">פרק ${a.ch} (${shortBook}) · ${a.pages}עמ' הערות</span>`));
     });
+    if(!day.isExamDay && !day.assignments.length && !(target && day.date===target)){
+      assignWrap.appendChild(el(`<span class="cal-chip" style="background:#eef6ee;color:#2d6a3e">${day.isFinalReview?'🔁 חזרה על ההערות לפי ROI':'🔁 תחקור מבחנים / חזרה'}</span>`));
+    } else if(day.isFinalReview && !day.isExamDay && !(target && day.date===target)){
+      assignWrap.appendChild(el(`<span class="cal-chip" style="background:#eef6ee;color:#2d6a3e">חלון חזרה</span>`));
+    }
     row.appendChild(assignWrap);
     list.appendChild(row);
   });
+
   wrap.appendChild(card);
   return wrap;
 }
@@ -2255,7 +2322,7 @@ function renderStage2(){
         <span style="font-weight:700">${sim.totalRemaining} עמ' הערות</span>
       </div>
       <div class="hint">קצב אפקטיבי: ${rateLabel}</div>
-      <div class="hint">תאריך סיום משוער לשלב 2: <b>${finishLabel}</b></div>
+      <div class="hint">${stage1Complete()?'שלב 2 בתהליך':'שלב 2 צפוי להתחיל'}: <b>${dayLabel(sim.start)} (${sim.start})</b> · תאריך סיום משוער לשלב 2: <b>${finishLabel}</b></div>
       ${statusHtml}
     </div>
   `);
