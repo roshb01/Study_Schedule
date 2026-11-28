@@ -869,6 +869,11 @@ function applyDeptExamPriority(baseQueue, startDate, maxDays){
   const stillNeedsPlacement = [];
   pinnedKeys.forEach(k=>{
     const {earliest, latest, book, ch, examDate} = pinned[k];
+    // already fully read in the first pass -> nothing to schedule
+    if(!baseQueue.some(u=>u.book===book && u.ch===ch && u.phase===1)){
+      notifications.push({book, ch, examDate, status:'done', date: null});
+      return;
+    }
     const natural = completionDateFor(baseQueue, book, ch, startDate, maxDays);
     if(natural && natural >= earliest && natural <= latest){
       notifications.push({book, ch, examDate, status:'ok-untouched', date: natural});
@@ -879,7 +884,8 @@ function applyDeptExamPriority(baseQueue, startDate, maxDays){
 
   if(!stillNeedsPlacement.length) return {queue: baseQueue, notifications};
 
-  let restUnits = baseQueue.filter(u=> !stillNeedsPlacement.includes(u.book+'-'+u.ch));
+  // only the first-pass reading is moved; review units stay in their normal place
+  let restUnits = baseQueue.filter(u=> !(u.phase===1 && stillNeedsPlacement.includes(u.book+'-'+u.ch)));
 
   // Chapters sharing a deadline (same exam) are placed together as one block, most urgent block
   // first, each as late as possible while every chapter in the block still meets the deadline.
@@ -892,7 +898,7 @@ function applyDeptExamPriority(baseQueue, startDate, maxDays){
     const keys = groups[L];
     const block = [];
     // keep the block in the normal (ROI/topic) order
-    baseQueue.forEach(u=>{ if(keys.includes(u.book+'-'+u.ch)) block.push(u); });
+    baseQueue.forEach(u=>{ if(u.phase===1 && keys.includes(u.book+'-'+u.ch)) block.push(u); });
     let lo=0, hi=restUnits.length, best=-1;
     while(lo<=hi){
       const mid=Math.floor((lo+hi)/2);
@@ -914,6 +920,8 @@ function applyDeptExamPriority(baseQueue, startDate, maxDays){
     else notifications.push({book, ch, examDate, status:'moved-ok', date: cd});
   });
 
+  // report every chapter's completion date against the FINAL order
+  notifications.forEach(n=>{ if(n.status==='ok-untouched'){ const d=completionDateFor(restUnits,n.book,n.ch,startDate,maxDays); if(d) n.date=d; } });
   return {queue: restUnits, notifications};
 }
 
@@ -1173,6 +1181,7 @@ function renderCore(){
           <div class="lbl">מהיום ועד לסיום המשוער</div>
         </div>
       </div>
+      ${deptExamBannerHtml(schedule)}
     </div>
     <div class="tabs">
       <button class="tab-btn" data-tab="today">היום</button>
@@ -1187,6 +1196,9 @@ function renderCore(){
     </div>
     <div id="panels"></div>
   `;
+
+  const deb = app.querySelector('#dept-banner');
+  if(deb) deb.onclick = ()=>{ ACTIVE_TAB='deptexams'; render(); };
 
   app.querySelectorAll('.tab-btn').forEach(b=>{
     if(b.dataset.tab===ACTIVE_TAB) b.classList.add('active');
@@ -1203,6 +1215,41 @@ function renderCore(){
   else if(ACTIVE_TAB==='deptexams') panels.appendChild(renderDeptExams());
   else if(ACTIVE_TAB==='stage2') panels.appendChild(renderStage2());
   else if(ACTIVE_TAB==='settings') panels.appendChild(renderSettings());
+}
+
+/* ---------- DEPARTMENT EXAM BANNER (top of every page) ---------- */
+function deptExamBannerHtml(schedule){
+  const today = todayStr();
+  const upcoming = (STATE.deptExams||[]).filter(e=>e.date>=today).sort((a,b)=>a.date<b.date?-1:1).slice(0,2);
+  if(!upcoming.length) return '';
+  const lastRead = {};
+  schedule.forEach(d=>d.assignments.forEach(a=>{ if(a.phase===1) lastRead[a.book+'-'+a.ch]=d.date; }));
+  const days = (a,b)=> Math.round((parseLocalDate(b)-parseLocalDate(a))/86400000);
+  const short = d=> parseLocalDate(d).toLocaleDateString('he-IL',{day:'numeric',month:'numeric'});
+  const blocks = upcoming.map(e=>{
+    const left = days(today, e.date);
+    const practiceStart = addDays(e.date, -(e.bufferDays||0));
+    const inPractice = today >= practiceStart;
+    const head = left===0 ? `🏥 מבחן מחלקה <b>היום</b> - בהצלחה!` : `🏥 מבחן מחלקה בעוד <b>${left} ימים</b> (${dayLabel(e.date)})`;
+    const practice = left===0 ? '' : (inPractice ? ` · 🟢 תקופת תרגול שאלות` : ` · תרגול שאלות מ-${short(practiceStart)} (בעוד ${days(today,practiceStart)} ימים)`);
+    let doneCount = 0;
+    const chips = e.chapters.map(c=>{
+      const meta = BOOK_META[c.book];
+      const u = UNITS.find(x=>x.book===c.book && x.ch===c.ch && x.phase===1);
+      const total = u ? u.pages : 0, done = u ? Math.min(total, STATE.unitProgress[u.key]||0) : 0;
+      const pct = total ? Math.round(done/total*100) : 0;
+      let st;
+      if(total && done>=total){ st='✅ נקרא'; doneCount++; }
+      else {
+        const fin = lastRead[c.book+'-'+c.ch];
+        const risk = !fin || fin > practiceStart;
+        st = `${pct>0?pct+'% · ':''}${risk?'🔴 צפוי ':'יסתיים '}${fin?short(fin):'—'}`;
+      }
+      return `<span style="display:inline-block;background:${meta.bg};color:${meta.color};border-radius:999px;padding:2px 9px;margin:2px;font-size:12px;font-weight:700">${meta.label} ${c.ch} · ${st}</span>`;
+    }).join('');
+    return `<div style="margin-top:6px">${head}${practice} · ${doneCount}/${e.chapters.length} פרקים נקראו</div><div>${chips}</div>`;
+  }).join('<hr style="border:none;border-top:1px solid rgba(255,255,255,.18);margin:8px 0">');
+  return `<div id="dept-banner" title="לחץ לפרטים בלשונית מבחני מחלקה" style="cursor:pointer;margin-top:14px;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.22);border-radius:14px;padding:10px 14px;color:#fff;font-size:13.5px;line-height:1.6">${blocks}</div>`;
 }
 
 /* ---------- TODAY TAB ---------- */
@@ -2136,6 +2183,7 @@ function renderDeptExams(){
   } else {
     const {deptExamNotifications} = simulate();
     const STATUS_META = {
+      'done': {icon:'✅', color:'var(--ok)', text:d=>`כבר נקרא במלואו - אפשר להתמקד בשאלות`},
       'ok-untouched': {icon:'✅', color:'var(--ok)', text:d=>`כבר בטווח הנכון, לא הוזז - צפוי להסתיים ${d}`},
       'moved-ok': {icon:'↗️', color:'var(--navy)', text:d=>`הוזז כדי להתאים לחלון - צפוי להסתיים ${d}`},
       'moved-still-early': {icon:'ℹ️', color:'var(--gold)', text:d=>`הוזז מאוחר ככל האפשר, אבל עדיין מוקדם יחסית (מסתיים ${d}) - זה קורה כשהמבחן רחוק משמעותית מסיום שלב 1; מומלץ לחזור על הפרק שוב סמוך למבחן`},
