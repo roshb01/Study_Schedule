@@ -441,6 +441,7 @@ let STATE = {
   dailyLog: {},       // 'YYYY-MM-DD' -> {practice:bool, anki:bool}
   syllabusManual: {}, // 'book-ch' -> bool (for syllabus chapters not tracked by the page-based plan)
   researchHours: {},  // 'YYYY-MM-DD' -> hours (0-2) dedicated to research/writing that day
+  paceFactor: 1,      // applied from the measured-pace card (1 = configured rates)
   partialHours: {},   // 'YYYY-MM-DD' -> total hours available that day (partial day; overrides the day type's hours)
   deptExams: [],       // [{key, date:'YYYY-MM-DD', bufferDays, chapters:[{book,ch}]}] department exams during stage 1
   stage2: {
@@ -496,6 +497,7 @@ function mergeIncomingState(incoming){
     syllabusManual: incoming.syllabusManual || {},
     researchHours: incoming.researchHours || {},
     partialHours: incoming.partialHours || {},
+    paceFactor: incoming.paceFactor || 1,
     deptExams: incoming.deptExams || [],
     stage2: {
       weakChapters: (incoming.stage2 && incoming.stage2.weakChapters) || [],
@@ -539,12 +541,19 @@ function saveState(){
    PROGRESS ENTRY LOG + SAFE ENTRY (prevents accidental double entry)
    ============================================================ */
 function unitTotal(key){ const u=UNITS.find(x=>x.key===key); return u?u.pages:Infinity; }
-function logEntry(scope,key,label,from,to,date){
+function logEntry(scope,key,label,from,to,date,skip){
   if(!STATE.entryLog) STATE.entryLog=[];
-  STATE.entryLog.push({id:Date.now().toString(36)+Math.random().toString(36).slice(2,5), ts:Date.now(), date:date||todayStr(), scope, key, label, delta:to-from});
+  STATE.entryLog.push({id:Date.now().toString(36)+Math.random().toString(36).slice(2,5), ts:Date.now(), date:date||todayStr(), scope, key, label, delta:to-from, ...(skip?{skip:true}:{})});
   if(STATE.entryLog.length>500) STATE.entryLog.splice(0, STATE.entryLog.length-500);
 }
 function s1Label(key){ const u=UNITS.find(x=>x.key===key); return u? `${BOOK_META[u.book].label} פרק ${u.ch}` : key; }
+function skipRefs(key){
+  const old=STATE.unitProgress[key]||0, tot=unitTotal(key);
+  if(old>=tot) return false;
+  STATE.unitProgress[key]=tot;
+  logEntry('s1',key,s1Label(key)+' · דילוג על רפרנסים',old,tot,null,true);
+  return true;
+}
 function applyS1(key,newVal,date){
   const old=STATE.unitProgress[key]||0;
   const v=Math.max(0,Math.min(unitTotal(key),Number(newVal)||0));
@@ -588,7 +597,7 @@ function renderEntryLogCard(forDate,title){
   if(!items.length){ box.appendChild(el(`<div class="empty-note">לא הוזנו עמודים ביום הזה.</div>`)); return card; }
   items.forEach(e=>{
     const t=new Date(e.ts); const hh=String(t.getHours()).padStart(2,'0')+':'+String(t.getMinutes()).padStart(2,'0');
-    const row=el(`<div class="assign-item"><div class="assign-controls"><span style="font-size:13px">${hh} · ${e.label} · <b>${e.delta>0?'+':''}${e.delta}</b> עמ'</span><button class="btn small secondary" style="margin-inline-start:auto">בטל</button></div></div>`);
+    const row=el(`<div class="assign-item"><div class="assign-controls"><span style="font-size:13px">${hh} · ${e.label} · <b>${e.delta>0?'+':''}${e.delta}</b> עמ'${e.skip?' (לא נספר כקריאה)':''}</span><button class="btn small secondary" style="margin-inline-start:auto">בטל</button></div></div>`);
     row.querySelector('button').onclick=()=>undoEntry(e.id);
     box.appendChild(row);
   });
@@ -738,11 +747,13 @@ function countResearchDaysInMonth(ymKey){
   return Object.keys(STATE.researchHours).filter(d=> d.startsWith(ymKey) && STATE.researchHours[d]>0).length;
 }
 
-function rateForUnit(u){
+function rateForUnitBase(u){
   if(u.kind==='summary') return STATE.settings.summaryRate;
   if(u.kind==='review') return STATE.settings.reviewRate;
   return STATE.settings.bookRate;
 }
+// planned rate = configured rate x the pace factor you chose to apply from your measured pace (default 1)
+function rateForUnit(u){ return rateForUnitBase(u) * (STATE.paceFactor || 1); }
 
 /* ============================================================
    SCHEDULING ENGINE
@@ -761,7 +772,7 @@ function remainingPages(u){
 // make the app hand out a fresh full day of work again.
 function hoursDoneToday(){
   const today=todayStr(), byKey={};
-  (STATE.entryLog||[]).forEach(e=>{ if(e.scope==='s1' && e.date===today) byKey[e.key]=(byKey[e.key]||0)+e.delta; });
+  (STATE.entryLog||[]).forEach(e=>{ if(e.scope==='s1' && e.date===today && !e.skip) byKey[e.key]=(byKey[e.key]||0)+e.delta; });
   let h=0;
   Object.keys(byKey).forEach(k=>{
     const pages=Math.max(0,byKey[k]); const u=UNITS.find(x=>x.key===k);
@@ -1461,6 +1472,7 @@ function renderToday(schedule){
           <input type="number" placeholder="עמ'" style="width:80px" data-unit="${a.unitKey}" data-planned="${a.pages}" class="progress-input"/>
           <button class="btn small add-pages" data-unit="${a.unitKey}">הוסף</button>
           <button class="btn small mark-done" data-unit="${a.unitKey}" data-pages="${a.pages}">סמנתי שהשלמתי את המתוכנן (+${a.pages})</button>
+          ${a.phase===1?`<button class="btn small secondary skip-refs" data-unit="${a.unitKey}" title="הגעת לרשימת המקורות? העמודים שנשארו יסומנו כדילוג ולא ייספרו כשעות קריאה">סיימתי את הפרק - השאר רפרנסים</button>`:''}
         </div>
       </div>
     `);
@@ -1481,6 +1493,14 @@ function renderToday(schedule){
     };
     inp._submit = submit;
     inp.addEventListener('keydown', e=>{ if(e.key==='Enter'){ e.preventDefault(); submit(); } });
+  });
+  list.querySelectorAll('.skip-refs').forEach(btn=>{
+    btn.onclick = ()=>{
+      const key=btn.dataset.unit; const left=unitTotal(key)-(STATE.unitProgress[key]||0);
+      if(left<=0) return;
+      if(!confirm(`${s1Label(key)}: לסמן את ${left} העמודים שנשארו כרפרנסים ולסיים את הפרק?\n(הם לא ייספרו כשעות קריאה, וניתן לבטל ב"הזנות של היום")`)) return;
+      skipRefs(key); saveState(); render();
+    };
   });
   list.querySelectorAll('.add-pages').forEach(btn=>{
     btn.onclick = ()=>{ const inp = btn.parentElement.querySelector('.progress-input'); inp._submit(); };
@@ -1888,8 +1908,56 @@ function renderPartialRangeCard(){
 }
 
 /* ---------- PROGRESS TAB ---------- */
+/* ---------- MEASURED PACE (stage 1) ---------- */
+const PACE_MIN_DAYS = 21, PACE_WINDOW_DAYS = 28;
+function measuredPace(){
+  const s1 = (STATE.entryLog||[]).filter(e=>e.scope==='s1');
+  if(!s1.length) return {ready:false, days:0};
+  const first = s1.map(e=>e.date).sort()[0];
+  const to = addDays(todayStr(), -1);
+  if(to < first) return {ready:false, days:0};
+  let from = addDays(to, -(PACE_WINDOW_DAYS-1)); if(from < first) from = first;
+  const days = Math.round((parseLocalDate(to)-parseLocalDate(first))/86400000)+1;
+  // planned reading hours in the window (on-call / partial / research days already reflected)
+  let planned = 0; for(let d=from; d<=to; d=addDays(d,1)) planned += netStudyHours(d, getDayType(d));
+  // actual reading hours = pages read / configured rate (reference pages skipped are excluded)
+  const byKey = {};
+  s1.forEach(e=>{ if(e.date>=from && e.date<=to && !e.skip) byKey[e.key]=(byKey[e.key]||0)+e.delta; });
+  let actual = 0, pages = 0;
+  Object.keys(byKey).forEach(k=>{ const u=UNITS.find(x=>x.key===k); const p=Math.max(0,byKey[k]); if(u && p>0){ actual += p/rateForUnitBase(u); pages += p; } });
+  const ratio = planned>0 ? actual/planned : null;
+  return {ready: days>=PACE_MIN_DAYS && ratio!=null, days, from, to, planned, actual, pages, ratio};
+}
+function renderPaceCard(){
+  const m = measuredPace();
+  const cur = STATE.paceFactor || 1;
+  const card = el(`<div class="card"><h2>הקצב שלך בפועל</h2><div id="pace-body"></div></div>`);
+  const body = card.querySelector('#pace-body');
+  const curNote = cur!==1 ? `<div class="hint">כרגע התוכנית מחושבת לפי <b>${Math.round(cur*100)}%</b> מהקצב בהגדרות. <button class="btn small secondary" id="pace-reset">חזור ל-100%</button></div>` : '';
+  if(!m.ready){
+    body.innerHTML = `<div class="hint">אחרי ${PACE_MIN_DAYS} ימים של נתונים תופיע כאן השוואה בין מה שתוכנן למה שהספקת בפועל (בלי עמודי רפרנסים), עם אפשרות לעדכן את התוכנית. ${m.days?`יש כרגע ${m.days} ימים - עוד ${PACE_MIN_DAYS-m.days}.`:''}</div>${curNote}`;
+  } else {
+    const pct = Math.round(m.ratio*100);
+    const suggested = Math.max(0.5, Math.min(1.5, Math.round(m.ratio*20)/20));
+    const finishWith = f=>{ const keep=STATE.paceFactor; STATE.paceFactor=f; const fd=simulate().finishDate; STATE.paceFactor=keep; return fd; };
+    const fNow = finishWith(cur), fSug = finishWith(suggested);
+    const lbl = d=> d? parseLocalDate(d).toLocaleDateString('he-IL',{day:'numeric',month:'long',year:'numeric'}) : '—';
+    body.innerHTML = `
+      <div style="font-size:15px">ב-${Math.round((parseLocalDate(m.to)-parseLocalDate(m.from))/86400000)+1} הימים האחרונים הספקת <b>${pct}%</b> ממה שתוכנן (${m.actual.toFixed(0)} מתוך ${m.planned.toFixed(0)} שעות קריאה, ${m.pages} עמ').</div>
+      <div class="hint">זה כולל גם קצב קריאה וגם עמידה בשעות - המערכת לא יודעת כמה זמן ישבת בפועל. החלט אם זה הקצב האמיתי שלך או פיגור זמני שתשלים.</div>
+      <div style="margin:8px 0">סיום שלב 1 לפי התוכנית הנוכחית: <b>${lbl(fNow)}</b><br/>סיום אם תתכנן לפי הקצב בפועל (${Math.round(suggested*100)}%): <b>${lbl(fSug)}</b></div>
+      ${Math.abs(suggested-cur)>=0.05?`<button class="btn" id="pace-apply">עדכן את התוכנית לקצב בפועל (${Math.round(suggested*100)}%)</button> <button class="btn secondary" id="pace-keep">השאר כמו שהוא</button>`:`<div class="hint">התוכנית כבר תואמת את הקצב בפועל.</div>`}
+      ${curNote}`;
+    const ap = body.querySelector('#pace-apply'); if(ap) ap.onclick=()=>{ STATE.paceFactor=suggested; saveState(); render(); };
+    const kp = body.querySelector('#pace-keep'); if(kp) kp.onclick=()=>{ kp.textContent='✓ נשאר כמו שהוא'; kp.disabled=true; };
+  }
+  const rs = body.querySelector('#pace-reset'); if(rs) rs.onclick=()=>{ STATE.paceFactor=1; saveState(); render(); };
+  return card;
+}
+
 function renderProgress(){
   const wrap = el(`<div class="tab-panel active"></div>`);
+  wrap.appendChild(renderPaceCard());
   const overall = overallProgress();
   const card = el(`
     <div class="card">
