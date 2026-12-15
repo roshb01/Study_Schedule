@@ -442,6 +442,7 @@ const DEFAULT_SETTINGS = {
   bookRate: 5,            // pages/hour reading from the book
   summaryRate: 10,        // pages/hour reading from a summary
   reviewRate: 12,         // pages/hour for the second-pass review of book chapters
+  reviewsInStage2: false, // true: skip the end-of-stage-1 review block; do those reviews between practice exams in stage 2
 };
 
 let STATE = {
@@ -1001,7 +1002,7 @@ function applyDeptExamPriority(baseQueue, startDate, maxDays){
 function simulate(maxDays=500){
   const today = todayStr();
   const startDate = today > getStartDate() ? today : getStartDate(); // always project forward from "now"
-  const baseQueue = UNITS.map(u=>({...u, remaining: remainingPages(u)})).filter(u=>u.remaining>0);
+  const baseQueue = UNITS.map(u=>({...u, remaining: (reviewsDeferred() && u.phase===2) ? 0 : remainingPages(u)})).filter(u=>u.remaining>0);
   const {queue: orderedQueue, notifications} = applyDeptExamPriority(baseQueue, startDate, maxDays);
   const result = runQueueSchedule(orderedQueue, startDate, maxDays);
   result.deptExamNotifications = notifications;
@@ -1032,9 +1033,22 @@ function chapterProgress(book,ch){
   units.forEach(u=>{ total+=u.pages; done+=Math.min(u.pages, STATE.unitProgress[u.key]||0); });
   return {done, total, pct: total? Math.round(done/total*100):0};
 }
+function reviewsDeferred(){ return !!STATE.settings.reviewsInStage2; }
 function stage1Complete(){
+  if(reviewsDeferred()){
+    // only the first pass counts; the summary reviews are done inside stage 2
+    return UNITS.filter(u=>u.phase===1 && !isExcluded(u.book,u.ch)).every(u=>(STATE.unitProgress[u.key]||0) >= u.pages);
+  }
   const overall = overallProgress();
   return overall.total > 0 && overall.done >= overall.total;
+}
+// review (phase 2) units still open - scheduled in stage 2 when reviews are deferred
+function deferredReviewItems(){
+  if(!reviewsDeferred()) return [];
+  return UNITS.filter(u=>u.phase===2 && !isExcluded(u.book,u.ch)).map(u=>{
+    const rem = Math.max(0, u.pages - (STATE.unitProgress[u.key]||0));
+    return {key:u.key, isReview:true, book:u.book, ch:u.ch, name:u.name, roi:u.roi, remaining:rem, total:u.pages, rate:STATE.settings.reviewRate};
+  }).filter(x=>x.remaining>0);
 }
 
 /* ============================================================
@@ -1127,7 +1141,13 @@ function stage2HoursDoneToday(rate){
   const today=todayStr(), byKey={};
   (STATE.entryLog||[]).forEach(e=>{ if(e.scope==='s2' && e.date===today) byKey[e.key]=(byKey[e.key]||0)+e.delta; });
   let pages=0; Object.keys(byKey).forEach(k=>{ pages+=Math.max(0,byKey[k]); });
-  return rate>0 ? pages/rate : 0;
+  let h = rate>0 ? pages/rate : 0;
+  // summary reviews done today inside stage 2 (logged as stage-1 entries)
+  if(reviewsDeferred() && stage1Complete()){
+    const rv={}; (STATE.entryLog||[]).forEach(e=>{ if(e.scope==='s1' && e.date===today && !e.skip && /-p2$/.test(e.key)) rv[e.key]=(rv[e.key]||0)+e.delta; });
+    Object.keys(rv).forEach(k=>{ if(rv[k]>0) h += rv[k]/STATE.settings.reviewRate; });
+  }
+  return h;
 }
 
 // Stage 2 starts the day after stage 1 is projected to finish (or today, once stage 1 is done).
@@ -1148,6 +1168,7 @@ function simulateStage2(maxDays=400, startOverride){
       return {...w, roi: src ? src.roi : 0, remaining: Math.max(0, (Number(w.notePages)||0) - (Number(w.pagesDone)||0))};
     })
     .filter(w=>w.remaining>0)
+    .concat(deferredReviewItems())
     .sort((a,b)=> b.roi - a.roi);
   const totalRemaining = remaining.reduce((s,w)=>s+w.remaining,0);
   const {rate, isReal, daysOfData} = stage2EffectiveRate();
@@ -1178,16 +1199,17 @@ function simulateStage2(maxDays=400, startOverride){
     const assignments = [];
     while(hoursBudget > 0.001 && qi < queue.length){
       const w = queue[qi];
-      const hoursNeeded = w.remaining / rate;
+      const r = w.rate || rate;
+      const hoursNeeded = w.remaining / r;
       if(hoursNeeded <= hoursBudget + 0.0001){
-        assignments.push({key:w.key, book:w.book, ch:w.ch, name:w.name, pages:w.remaining, roi:w.roi});
+        assignments.push({key:w.key, book:w.book, ch:w.ch, name:w.name, pages:w.remaining, roi:w.roi, isReview:!!w.isReview});
         hoursBudget -= hoursNeeded;
         w.remaining = 0;
         qi++;
       } else {
-        const pagesNow = Math.floor(hoursBudget * rate);
+        const pagesNow = Math.floor(hoursBudget * r);
         if(pagesNow<=0) break;
-        assignments.push({key:w.key, book:w.book, ch:w.ch, name:w.name, pages:pagesNow, roi:w.roi});
+        assignments.push({key:w.key, book:w.book, ch:w.ch, name:w.name, pages:pagesNow, roi:w.roi, isReview:!!w.isReview});
         w.remaining -= pagesNow;
         hoursBudget = 0;
       }
@@ -1249,7 +1271,7 @@ function renderCore(){
         </div>
         <div class="stat-card">
           <div class="num">${finishLabel}</div>
-          <div class="lbl">תאריך סיום ריאלי משוער למעבר ראשוני + חזרות</div>
+          <div class="lbl">${reviewsDeferred() ? 'תאריך סיום ריאלי משוער למעבר ראשוני (החזרות בשלב 2)' : 'תאריך סיום ריאלי משוער למעבר ראשוני + חזרות'}</div>
         </div>
         <div class="stat-card">
           <div class="num">${daysLeftToFinish ?? '—'} ימים</div>
@@ -1631,7 +1653,7 @@ function renderTodayStage2(){
   `));
 
   const st2 = STATE.stage2;
-  if(!st2.weakChapters.length){
+  if(!st2.weakChapters.length && !deferredReviewItems().length){
     wrap.appendChild(el(`
       <div class="card">
         <div class="empty-note">עדיין לא הוספת פרקים חלשים לשלב 2. עבור לטאב "שלב 2 - סימולציות" כדי להוסיף פרקים ולהתחיל.</div>
@@ -1654,7 +1676,7 @@ function renderTodayStage2(){
   const card = el(`
     <div class="card">
       <div class="today-date">${usingFallback ? 'היום הקרוב עם משימות:' : 'היום'} — ${dayLabel(day.date)} (${day.date})</div>
-      <h2>${day.isExamDay ? '📝 יום מבחן תרגול - חסום ללמידה' : 'חזרה על פרקים חלשים'}</h2>
+      <h2>${day.isExamDay ? '📝 יום מבחן תרגול - חסום ללמידה' : (reviewsDeferred() ? 'פרקים חלשים וחזרות על סיכומים' : 'חזרה על פרקים חלשים')}</h2>
       <div class="assign-list" id="s2today-list"></div>
     </div>
   `);
@@ -1667,6 +1689,34 @@ function renderTodayStage2(){
   }
 
   day.assignments.forEach(a=>{
+    if(a.isReview){
+      const u = UNITS.find(x=>x.key===a.key); if(!u) return;
+      const meta = BOOK_META[u.book]; const done = STATE.unitProgress[u.key]||0;
+      const item = el(`
+        <div class="assign-item">
+          <div class="assign-top">
+            <div><span class="pill" style="background:${meta.bg};color:${meta.color}">${meta.label}</span>
+              <span class="assign-title">פרק ${u.ch}: ${u.name}</span></div>
+            <div class="assign-meta">🔁 חזרה על הסיכום (נדחתה משלב 1) · ROI ${u.roi} · מתוכנן להיום: ${a.pages} עמ'</div>
+          </div>
+          <div class="assign-controls">
+            <label style="font-size:12.5px;color:var(--ink-soft)">נקרא עד כה: <b>${done}</b> מתוך ${u.pages} · כמה עמודים קראת עכשיו?</label>
+            <input type="number" placeholder="עמ'" style="width:80px" class="s2rev-input"/>
+            <button class="btn small s2rev-add">הוסף</button>
+          </div>
+        </div>`);
+      const inp = item.querySelector('.s2rev-input');
+      const go = ()=>{
+        const add = Math.round(Number(inp.value)||0); if(!add) return;
+        const v = Math.max(0, Math.min(u.pages, done + add)); if(v===done){ inp.value=''; return; }
+        if(!confirmEntry(s1Label(u.key), done, v, a.pages)){ inp.value=''; return; }
+        applyS1(u.key, v); saveState(); render();
+      };
+      inp.addEventListener('keydown', e=>{ if(e.key==='Enter'){ e.preventDefault(); go(); } });
+      item.querySelector('.s2rev-add').onclick = go;
+      list.appendChild(item);
+      return;
+    }
     const w = st2.weakChapters.find(x=>x.key===a.key);
     if(!w) return;
     const meta = BOOK_META[w.book];
@@ -1811,7 +1861,7 @@ function renderCalendar(schedule){
     day.assignments.forEach(a=>{
       const meta = BOOK_META[a.book];
       const shortBook = a.book==='Gabbe'?'מ':a.book==='Novak'?'ג':'פ';
-      assignWrap.appendChild(el(`<span class="cal-chip" style="background:${meta.bg};color:${meta.color}">פרק ${a.ch} (${shortBook}) · ${a.pages}עמ' הערות</span>`));
+      assignWrap.appendChild(el(`<span class="cal-chip" style="background:${meta.bg};color:${meta.color}">פרק ${a.ch} (${shortBook}) · ${a.pages}עמ' ${a.isReview?'חזרה על סיכום':'הערות'}</span>`));
     });
     if(!day.isExamDay && !day.assignments.length && !(target && day.date===target)){
       assignWrap.appendChild(el(`<span class="cal-chip" style="background:#eef6ee;color:#2d6a3e">${day.isFinalReview?'🔁 חזרה על ההערות לפי ROI':'🔁 תחקור מבחנים / חזרה'}</span>`));
@@ -2367,6 +2417,29 @@ function renderDeptExams(){
 }
 
 
+/* ---------- REVIEW STRATEGY (where the summary reviews go) ---------- */
+function reviewHoursLeft(){
+  return UNITS.filter(u=>u.phase===2 && !isExcluded(u.book,u.ch)).reduce((h,u)=>h+Math.max(0,u.pages-(STATE.unitProgress[u.key]||0))/STATE.settings.reviewRate,0);
+}
+function renderReviewStrategyCard(){
+  const on = reviewsDeferred();
+  const lbl = d=> d? parseLocalDate(d).toLocaleDateString('he-IL',{day:'numeric',month:'long'}) : '—';
+  const finishWith = v=>{ const keep=STATE.settings.reviewsInStage2; STATE.settings.reviewsInStage2=v; const f=simulate().finishDate; STATE.settings.reviewsInStage2=keep; LAST_S1_FINISH=simulate().finishDate; return f; };
+  const fOff = finishWith(false), fOn = finishWith(true);
+  const card = el(`
+    <div class="card">
+      <h2>אסטרטגיית החזרות על הסיכומים</h2>
+      <div class="hint">החזרות על סיכומי הפרקים עם ROI 40 ומעלה (כ-${Math.round(reviewHoursLeft())} שעות שנשארו) יכולות להיעשות ברצף בסוף שלב 1, או להיפרס בין מבחני התרגול בשלב 2 - לפי ROI, יחד עם הפרקים החלשים.</div>
+      <div style="margin:8px 0">
+        <label style="display:block;margin-bottom:6px"><input type="radio" name="rvs" value="0" ${on?'':'checked'}/> ברצף בסוף שלב 1 - שלב 1 מסתיים ב-<b>${lbl(fOff)}</b></label>
+        <label style="display:block"><input type="radio" name="rvs" value="1" ${on?'checked':''}/> בין מבחני התרגול בשלב 2 - המבחנים מתחילים כבר אחרי ${lbl(fOn)}</label>
+      </div>
+      <div class="hint">אפשר להחליף בכל שלב. חזרות שכבר עשית נשמרות בכל מקרה.</div>
+    </div>`);
+  card.querySelectorAll('input[name=rvs]').forEach(r=>r.onchange=()=>{ STATE.settings.reviewsInStage2 = r.value==='1'; saveState(); render(); });
+  return card;
+}
+
 /* ---------- "WHAT TO DROP" PLANNER ---------- */
 const DROP_PLAN = {n:null, result:null};
 function computeDropPlan(n){
@@ -2613,6 +2686,7 @@ function renderStage2(){
   wrap.appendChild(examCard);
   wrap.appendChild(forecastCard);
   wrap.appendChild(renderDropPlanner());
+  wrap.insertBefore(renderReviewStrategyCard(), wrap.firstChild);
   return wrap;
 }
 
@@ -2642,7 +2716,7 @@ function renderSettings(){
   `);
   card.querySelector('#save-settings').onclick = ()=>{
     const monthVal = card.querySelector('#s-startdate').value; // 'YYYY-MM'
-    STATE.settings = {
+    STATE.settings = { ...STATE.settings,
       startDate: monthVal ? monthVal + '-01' : DEFAULT_SETTINGS.startDate,
       regularHours: Number(card.querySelector('#s-regular').value)||8,
       reducedHours: Number(card.querySelector('#s-reduced').value)||3.5,
